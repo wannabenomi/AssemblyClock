@@ -1,2 +1,1 @@
-Clock session started.
-Clock session ended.
+Session started.
