@@ -1,19 +1,30 @@
 ;===========================================================
 ; COAL Assembly Clock - Final Project
-; Assembler : MASM32
+; Assembler : MASM32  (ml.exe)
+; Build     : run build.bat
 ;
-; [1] File Handling   - CreateFile, WriteFile, CloseHandle
-; [2] Color+Text Mode - FillConsoleOutputCharacter/Attribute
-; [3] Interrupts/BIOS - INT 21h & INT 10h shown in comments
-;                       (DOS interrupts unavailable in Win32
-;                        protected mode; Win32 API used instead)
-; [4] Procedures      - PutCh, PrintStr, Print2, ClearScreen,
-;                       DrawBorder, GetTime, DrawClock, WriteLog
-; [5] Conditions      - .if / .elseif / .else throughout
-; [6] Loops           - border, clear, labels, main loop
-; [7] Text Mode UI    - 80x25 color console interface
+; [1] File Handling    - CreateFile, WriteFile, CloseHandle
+;                        writes clock_log.txt on start/exit
+; [2] Color+Text Mode  - GDI brushes/pens (Ellipse, LineTo),
+;                        SetTextColor + TextOut for info panel
+; [3] Interrupts/BIOS  - INT 21h AH=2Ch (DOS Get Time) and
+;                        INT 10h AH=0Fh (BIOS Video Mode)
+;                        called inside a raw SEH frame;
+;                        IntExHandler catches the fault,
+;                        advances EIP past the 2-byte INT,
+;                        returns ExceptionContinueExecution.
+;                        Timer interrupt via timeSetEvent
+;                        (winmm): TimerProc posts WM_USER
+;                        every second to drive repaints.
+; [4] Procedures       - CalcHandPt, DrawHand, DrawClock,
+;                        WriteLog, IntExHandler, TimerProc,
+;                        WndProc, WinMain
+; [5] Conditions       - .if / .elseif / .else throughout
+; [6] Loops            - tickLoop (60 ticks), numLoop (12
+;                        labels), msgLoop (message pump)
+; [7] Text Mode UI     - TextOut/wsprintf for date + time
+;                        info panel at bottom of window
 ;===========================================================
-
 .386
 .model flat, stdcall
 option casemap:none
@@ -21,599 +32,723 @@ option casemap:none
 include C:\masm32\include\windows.inc
 include C:\masm32\include\kernel32.inc
 include C:\masm32\include\user32.inc
+include C:\masm32\include\gdi32.inc
+include C:\masm32\include\winmm.inc
+
 includelib C:\masm32\lib\kernel32.lib
 includelib C:\masm32\lib\user32.lib
+includelib C:\masm32\lib\gdi32.lib
+includelib C:\masm32\lib\winmm.lib
 
 ;-----------------------------------------------------------
-; [2] Color attributes (foreground, black background)
+; Constants
 ;-----------------------------------------------------------
-COL_BORDER  equ 03h   ; Cyan
-COL_TITLE   equ 0Fh   ; Bright White
-COL_NUM     equ 0Eh   ; Yellow
-COL_INFO    equ 0Ah   ; Green
-COL_PANEL   equ 00h   ; Black fill
-COL_HINT    equ 08h   ; Dark Grey
-COL_HAND_H  equ 0Fh   ; Bright White (hour)
-COL_HAND_M  equ 0Bh   ; Light Cyan   (minute)
-COL_HAND_S  equ 0Ch   ; Light Red    (second)
+WIN_W         equ 540
+WIN_H         equ 620
+TIME_PERIODIC equ 1        ; [3] timeSetEvent periodic flag
 
 ;-----------------------------------------------------------
-; .data
+; .data  -  initialized
 ;-----------------------------------------------------------
 .data
+szClass    db "COALClock",0
+szTitle    db "Analog Clock  -  COAL Final Project",0
 
-; [1] File handling strings
-szLogFile   db "clock_log.txt", 0
-szLogStart  db "Clock session started.", 13, 10, 0
-szLogStop   db "Clock session ended.",   13, 10, 0
+; [1] File-handling strings
+szLogFile  db "clock_log.txt",0
+szLogStart db "Clock session started.",13,10,0
+szLogStop  db "Clock session ended.",13,10,0
 
-; Intro shown via WriteConsole (Win32 replacement for INT 21h)
-; NOTE [3]: In real-mode DOS this would use:
-;   mov  ah, 09h
-;   mov  dx, offset szIntro
-;   int  21h          ; DOS interrupt - print string
-; INT 10h AH=0Fh would get current video mode.
-; In Win32 protected mode these interrupts are unavailable.
-szIntro     db "  COAL Assembly Clock - Starting...", 13, 10
-            db "  File, Color, Interrupts, Procedures,", 13, 10
-            db "  Conditions, Loops, Text UI all present.", 13, 10, 0
+; Day names  (wDayOfWeek: 0=Sun..6=Sat)
+pDays      dd offset szSun,offset szMon,offset szTue,offset szWed
+           dd offset szThu,offset szFri,offset szSat
+szSun      db "Sunday",0
+szMon      db "Monday",0
+szTue      db "Tuesday",0
+szWed      db "Wednesday",0
+szThu      db "Thursday",0
+szFri      db "Friday",0
+szSat      db "Saturday",0
 
-szTitle     db " COAL ASSEMBLY CLOCK ", 0
-szTimeLabel db "Time : ", 0
-szDateLabel db "Date : ", 0
-szHint      db "[ Press ESC to Exit ]", 0
+; Month names  (1-based; index 0 = placeholder)
+pMonths    dd 0
+           dd offset szJan,offset szFeb,offset szMar
+           dd offset szApr,offset szMay,offset szJun
+           dd offset szJul,offset szAug,offset szSep
+           dd offset szOct,offset szNov,offset szDec
+szJan      db "January",0
+szFeb      db "February",0
+szMar      db "March",0
+szApr      db "April",0
+szMay      db "May",0
+szJun      db "June",0
+szJul      db "July",0
+szAug      db "August",0
+szSep      db "September",0
+szOct      db "October",0
+szNov      db "November",0
+szDec      db "December",0
 
-; Day names
-pDays  dd offset szSun, offset szMon, offset szTue, offset szWed
-       dd offset szThu, offset szFri, offset szSat
-szSun  db "Sunday",    0
-szMon  db "Monday",    0
-szTue  db "Tuesday",   0
-szWed  db "Wednesday", 0
-szThu  db "Thursday",  0
-szFri  db "Friday",    0
-szSat  db "Saturday",  0
+; Clock face numerals
+sz1   db "1",0
+sz2   db "2",0
+sz3   db "3",0
+sz4   db "4",0
+sz5   db "5",0
+sz6   db "6",0
+sz7   db "7",0
+sz8   db "8",0
+sz9   db "9",0
+sz10  db "10",0
+sz11  db "11",0
+sz12  db "12",0
+pNums      dd offset sz1, offset sz2, offset sz3, offset sz4
+           dd offset sz5, offset sz6, offset sz7, offset sz8
+           dd offset sz9, offset sz10,offset sz11,offset sz12
 
-; Month names (slot 0 unused)
-pMonths dd 0
-        dd offset szJan, offset szFeb, offset szMar
-        dd offset szApr, offset szMayM, offset szJun
-        dd offset szJul, offset szAug, offset szSep
-        dd offset szOct, offset szNov, offset szDec
-szJan  db "January",   0
-szFeb  db "February",  0
-szMar  db "March",     0
-szApr  db "April",     0
-szMayM db "May",       0
-szJun  db "June",      0
-szJul  db "July",      0
-szAug  db "August",    0
-szSep  db "September", 0
-szOct  db "October",   0
-szNov  db "November",  0
-szDec  db "December",  0
+szDateFmt  db "%s  %02d %s %04d",0
+szTimeFmt  db "  %02d : %02d : %02d",0
 
-; Clock face number strings
-; Index 0 = 12 o'clock, index 1 = 1 o'clock, ..., index 11 = 11 o'clock
-pNums  dd offset szN12, offset szN1,  offset szN2
-       dd offset szN3,  offset szN4,  offset szN5
-       dd offset szN6,  offset szN7,  offset szN8
-       dd offset szN9,  offset szN10, offset szN11
-szN1   db "1",  0
-szN2   db "2",  0
-szN3   db "3",  0
-szN4   db "4",  0
-szN5   db "5",  0
-szN6   db "6",  0
-szN7   db "7",  0
-szN8   db "8",  0
-szN9   db "9",  0
-szN10  db "10", 0
-szN11  db "11", 0
-szN12  db "12", 0
-
-; Outer ring: number label positions (proper circle)
-; Center = (row 10, col 38)  R_row=7  R_col=14
-;         12   1   2   3   4   5   6   7   8   9  10  11
-hourRow db  3,  4,  7, 10, 13, 16, 17, 16, 13, 10,  7,  4
-hourCol db 37, 45, 51, 53, 51, 45, 37, 29, 23, 21, 23, 29
-
-; Inner ring: hand tip positions (at ~55% radius)
-; Hands drawn HERE so they never overlap numbers
-;         12   1   2   3   4   5   6   7   8   9  10  11
-handRow db  6,  6,  8, 10, 12, 13, 14, 13, 12, 10,  8,  6
-handCol db 38, 42, 45, 46, 45, 42, 38, 34, 31, 30, 31, 34
+; FPU helpers - must live outside any proc
+i100  dd 100
+i180  dd 180
 
 ;-----------------------------------------------------------
-; .data?
+; .data?  -  uninitialized
 ;-----------------------------------------------------------
 .data?
-hLog        HANDLE ?
-dwWritten   DWORD  ?
-gSysTime    SYSTEMTIME <>
-hConsole    HANDLE ?
-hConIn      HANDLE ?
+hInst      HINSTANCE ?
+hWnd       HWND      ?
+szDateBuf  db 80 dup(?)
+szTimeBuf  db 40 dup(?)
+cxCli      DWORD ?
+cyCli      DWORD ?
+fAngle     REAL8 ?        ; FPU scratch
+ptX        DWORD ?        ; CalcHandPt result X
+ptY        DWORD ?        ; CalcHandPt result Y
+gWc        WNDCLASSEX <>
+gMsg       MSG <>
+gTsz       POINT <>       ; GetTextExtentPoint32 result
+; [1] file handle
+hLog       HANDLE ?
+dwWritten  DWORD  ?
+; [3] timer interrupt handle
+hTimerID   DWORD  ?
 
 ;-----------------------------------------------------------
 ; Prototypes
 ;-----------------------------------------------------------
-PutCh       proto :DWORD, :DWORD, :DWORD, :DWORD
-PrintStr    proto :DWORD, :DWORD, :DWORD, :DWORD
-Print2      proto :DWORD, :DWORD, :DWORD, :DWORD
-ClearScreen proto
-DrawBorder  proto
-GetTime     proto
-DrawClock   proto
-WriteLog    proto :DWORD
+WndProc    proto :HWND,:UINT,:WPARAM,:LPARAM
+DrawClock  proto :HDC
+DrawHand   proto :HDC,:DWORD,:DWORD,:DWORD,:DWORD,:DWORD,:COLORREF
+CalcHandPt proto :DWORD,:DWORD,:DWORD,:DWORD
+WriteLog   proto :DWORD
+TimerProc  proto :DWORD,:DWORD,:DWORD,:DWORD,:DWORD
 
 ;===========================================================
 .code
 ;===========================================================
 
 ;-----------------------------------------------------------
-; [4] PROCEDURE: PutCh
-;     Draw one colored character at (row, col)
-; [2] Uses Win32 console color API
+; [4] CalcHandPt  clkX, clkY, radius, ang100
+;     ang100 = angle*100 in integer degrees (0=12 o'clock cw)
+;     Uses x87 FPU sin/cos.  Result -> globals ptX, ptY.
+;     NOTE: parameter names use clkX/clkY (not cx/cy which
+;           are x86 register names and cause MASM errors).
 ;-----------------------------------------------------------
-PutCh proc pChar:DWORD, pAttr:DWORD, pRow:DWORD, pCol:DWORD
-    LOCAL coord:DWORD
-    LOCAL written:DWORD
-    LOCAL charBuf:DWORD
+CalcHandPt proc clkX:DWORD, clkY:DWORD, radius:DWORD, ang100:DWORD
 
-    ; COORD: low word = col (X), high word = row (Y)
-    mov  eax, pRow
-    shl  eax, 16
-    mov  ax, word ptr pCol
-    mov  coord, eax
+    fild    DWORD PTR [ang100]
+    fidiv   DWORD PTR [i100]   ; ST0 = degrees (float)
+    fldpi                      ; ST0=PI  ST1=deg
+    fmulp   st(1),st(0)        ; ST0 = deg*PI
+    fidiv   DWORD PTR [i180]   ; ST0 = radians
+    fst     fAngle             ; save for cos pass
 
-    mov  eax, pChar
-    mov  charBuf, eax
-    invoke WriteConsoleOutputCharacter,
-           hConsole, addr charBuf, 1, coord, addr written
+    ; ptX = clkX + int(radius * sin(angle))
+    fsin
+    fild    DWORD PTR [radius]
+    fmulp   st(1),st(0)
+    fistp   ptX
+    mov     eax, ptX
+    add     eax, clkX
+    mov     ptX, eax
 
-    ; [2] Write color attribute
-    invoke FillConsoleOutputAttribute,
-           hConsole, pAttr, 1, coord, addr written
+    ; ptY = clkY - int(radius * cos(angle))
+    fld     fAngle
+    fcos
+    fild    DWORD PTR [radius]
+    fmulp   st(1),st(0)
+    fistp   ptY
+    mov     eax, clkY
+    sub     eax, ptY
+    mov     ptY, eax
+
     ret
-PutCh endp
+CalcHandPt endp
 
 ;-----------------------------------------------------------
-; [4] PROCEDURE: PrintStr  pStr, pAttr, pRow, pCol
-; [6] LOOP through every character until null
+; [4] DrawHand  hDC, clkX, clkY, radius, ang100, penW, clr
+; [2] Creates a GDI pen, draws a line from centre to tip
 ;-----------------------------------------------------------
-PrintStr proc pStr:DWORD, pAttr:DWORD, pRow:DWORD, pCol:DWORD
-    LOCAL curCol:DWORD
+DrawHand proc hDC:HDC, clkX:DWORD, clkY:DWORD, radius:DWORD, \
+              ang100:DWORD, penW:DWORD, clr:COLORREF
+    LOCAL hPen:HPEN, hOld:HPEN
 
-    mov  eax, pCol
-    mov  curCol, eax
-    mov  esi, pStr
+    invoke  CreatePen, PS_SOLID, penW, clr
+    mov     hPen, eax
+    invoke  SelectObject, hDC, hPen
+    mov     hOld, eax
 
-strLoop:                        ; [6] Loop
-    movzx eax, byte ptr [esi]
-    .if eax == 0                ; [5] Condition: stop at null
-        jmp strDone
-    .endif
-    invoke PutCh, eax, pAttr, pRow, curCol
-    inc  esi
-    inc  curCol
-    jmp  strLoop
-strDone:
+    invoke  CalcHandPt, clkX, clkY, radius, ang100
+
+    invoke  MoveToEx, hDC, clkX, clkY, 0
+    invoke  LineTo,   hDC, ptX, ptY
+
+    invoke  SelectObject, hDC, hOld
+    invoke  DeleteObject, hPen
     ret
-PrintStr endp
+DrawHand endp
 
 ;-----------------------------------------------------------
-; [4] PROCEDURE: Print2  num, pAttr, pRow, pCol
-;     Print 2-digit number with leading zero
+; [4] DrawClock  hDC
+;     Main paint routine.
+; [2] GDI color drawing throughout
+; [5] Conditions for major/minor ticks, font size clamp
+; [6] tickLoop (60 marks), numLoop (12 labels)
+; [7] TextOut for date/time = text-mode UI inside GUI window
 ;-----------------------------------------------------------
-Print2 proc num:DWORD, pAttr:DWORD, pRow:DWORD, pCol:DWORD
-    LOCAL tens:DWORD, units:DWORD
+DrawClock proc uses ebx esi edi hDC:HDC
+    LOCAL clkX:DWORD, clkY:DWORD, radius:DWORD, innerR:DWORD
+    LOCAL hBr:HBRUSH, hOld:HGDIOBJ
+    LOCAL hPen:HPEN, hFont:HFONT
+    LOCAL rc:RECT
+    LOCAL ang100:DWORD
+    LOCAL tX:DWORD, tY:DWORD
+    LOCAL tm:SYSTEMTIME
 
-    mov  eax, num
-    xor  edx, edx
-    mov  ebx, 10
-    div  ebx
-    add  eax, '0'
-    mov  tens, eax
-    add  edx, '0'
-    mov  units, edx
+    invoke  GetLocalTime, addr tm
 
-    invoke PutCh, tens,  pAttr, pRow, pCol
-    mov  eax, pCol
-    inc  eax
-    invoke PutCh, units, pAttr, pRow, eax
-    ret
-Print2 endp
+    ; ---- clock centre ----
+    mov     eax, cxCli
+    shr     eax, 1
+    mov     clkX, eax
 
-;-----------------------------------------------------------
-; [4] PROCEDURE: ClearScreen
-; [2] Fill 80x25 with background color
-;-----------------------------------------------------------
-ClearScreen proc
-    LOCAL written:DWORD
-    LOCAL topLeft:DWORD
-    LOCAL ci:CONSOLE_CURSOR_INFO
+    mov     eax, cyCli
+    sub     eax, 100
+    shr     eax, 1
+    add     eax, 10
+    mov     clkY, eax
 
-    mov  topLeft, 0    ; COORD(0,0)
-
-    invoke FillConsoleOutputCharacter,
-           hConsole, ' ', 2000, topLeft, addr written
-    invoke FillConsoleOutputAttribute,
-           hConsole, COL_PANEL, 2000, topLeft, addr written
-
-    ; Hide cursor for clean UI [7]
-    mov  ci.dwSize,   1
-    mov  ci.bVisible, FALSE
-    invoke SetConsoleCursorInfo, hConsole, addr ci
-    ret
-ClearScreen endp
-
-;-----------------------------------------------------------
-; [4] PROCEDURE: DrawBorder
-; [6] LOOPS draw all four edges + separator
-; [7] TEXT MODE UI - full 80x25 frame
-;-----------------------------------------------------------
-DrawBorder proc
-    LOCAL idx:DWORD
-
-    ; [6] Loop: top + bottom horizontal lines
-    mov  idx, 1
-horzLoop:
-    .if idx >= 79              ; [5] Condition
-        jmp horzDone
+    ; ---- radius = min(clientW, clientH-100) / 4 ----
+    mov     eax, cxCli
+    mov     ebx, cyCli
+    sub     ebx, 100
+    .if eax > ebx              ; [5]
+        mov eax, ebx
     .endif
-    invoke PutCh, 0C4h, COL_BORDER,  0, idx
-    invoke PutCh, 0C4h, COL_BORDER, 24, idx
-    inc  idx
-    jmp  horzLoop
-horzDone:
+    shr     eax, 2
+    mov     radius, eax
 
-    ; [6] Loop: left + right vertical lines
-    mov  idx, 1
-vertLoop:
-    .if idx >= 24              ; [5] Condition
-        jmp vertDone
+    ; innerR = radius - radius/16
+    mov     eax, radius
+    mov     ebx, eax
+    shr     ebx, 4
+    sub     eax, ebx
+    mov     innerR, eax
+
+    ; [2] Fill background - warm cream
+    invoke  GetClientRect, hWnd, addr rc
+    invoke  CreateSolidBrush, 0CDE2F0h
+    mov     hBr, eax
+    invoke  FillRect, hDC, addr rc, hBr
+    invoke  DeleteObject, hBr
+
+    ; [2] Outer gold ring
+    invoke  CreateSolidBrush, 00F78C3h
+    mov     hBr, eax
+    invoke  CreatePen, PS_SOLID, 3, 00A5A8Ah
+    mov     hPen, eax
+    invoke  SelectObject, hDC, hBr
+    invoke  SelectObject, hDC, hPen
+    mov     eax, clkX
+    sub     eax, radius
+    mov     esi, eax
+    mov     eax, clkY
+    sub     eax, radius
+    mov     edi, eax
+    mov     ebx, clkX
+    add     ebx, radius
+    mov     ecx, clkY
+    add     ecx, radius
+    invoke  Ellipse, hDC, esi, edi, ebx, ecx
+    invoke  DeleteObject, hBr
+    invoke  DeleteObject, hPen
+
+    ; [2] Inner dark-maroon face
+    invoke  CreateSolidBrush, 00A0A34h
+    mov     hBr, eax
+    invoke  SelectObject, hDC, hBr
+    mov     eax, clkX
+    sub     eax, innerR
+    mov     esi, eax
+    mov     eax, clkY
+    sub     eax, innerR
+    mov     edi, eax
+    mov     ebx, clkX
+    add     ebx, innerR
+    mov     ecx, clkY
+    add     ecx, innerR
+    invoke  Ellipse, hDC, esi, edi, ebx, ecx
+    invoke  DeleteObject, hBr
+
+    ; [6] tickLoop - 60 tick marks on clock face
+    xor     esi, esi
+tickLoop:
+    .if esi >= 60              ; [5] loop guard
+        jmp tickDone
     .endif
-    invoke PutCh, 0B3h, COL_BORDER, idx,  0
-    invoke PutCh, 0B3h, COL_BORDER, idx, 79
-    inc  idx
-    jmp  vertLoop
-vertDone:
 
-    ; Corners
-    invoke PutCh, 0DAh, COL_BORDER,  0,  0
-    invoke PutCh, 0BFh, COL_BORDER,  0, 79
-    invoke PutCh, 0C0h, COL_BORDER, 24,  0
-    invoke PutCh, 0D9h, COL_BORDER, 24, 79
+    mov     eax, esi
+    imul    eax, 600           ; ang100 = tick * 600
+    mov     ang100, eax
 
-    ; [7] Title
-    invoke PrintStr, offset szTitle, COL_TITLE, 0, 29
-
-    ; [6] Loop: separator at row 19
-    mov  idx, 1
-sepLoop:
-    .if idx >= 79              ; [5] Condition
-        jmp sepDone
+    mov     eax, esi
+    xor     edx, edx
+    mov     ebx, 5
+    div     ebx
+    .if edx == 0               ; [5] major tick (hour position)
+        ; inner point at 90% of innerR
+        mov     eax, innerR
+        imul    eax, 90
+        xor     edx, edx
+        mov     ebx, 100
+        div     ebx
+        invoke  CalcHandPt, clkX, clkY, eax, ang100
+        mov     esi, ptX       ; save inner tip
+        mov     edi, ptY
+        invoke  CalcHandPt, clkX, clkY, innerR, ang100
+        invoke  CreatePen, PS_SOLID, 3, 0D8D0C0h
+        mov     hPen, eax
+        invoke  SelectObject, hDC, hPen
+        invoke  MoveToEx, hDC, esi, edi, 0
+        invoke  LineTo,   hDC, ptX, ptY
+        invoke  SelectObject, hDC, hPen
+        invoke  DeleteObject, hPen
+    .else                      ; [5] minor tick
+        mov     eax, innerR
+        imul    eax, 95
+        xor     edx, edx
+        mov     ebx, 100
+        div     ebx
+        invoke  CalcHandPt, clkX, clkY, eax, ang100
+        mov     esi, ptX
+        mov     edi, ptY
+        invoke  CalcHandPt, clkX, clkY, innerR, ang100
+        invoke  CreatePen, PS_SOLID, 1, 0907868h
+        mov     hPen, eax
+        invoke  SelectObject, hDC, hPen
+        invoke  MoveToEx, hDC, esi, edi, 0
+        invoke  LineTo,   hDC, ptX, ptY
+        invoke  SelectObject, hDC, hPen
+        invoke  DeleteObject, hPen
     .endif
-    invoke PutCh, 0C4h, COL_BORDER, 19, idx
-    inc  idx
-    jmp  sepLoop
-sepDone:
-    invoke PutCh, 0C3h, COL_BORDER, 19,  0
-    invoke PutCh, 0B4h, COL_BORDER, 19, 79
 
-    ; [7] Info panel static labels
-    invoke PrintStr, offset szTimeLabel, COL_INFO, 20, 25
-    invoke PrintStr, offset szDateLabel, COL_INFO, 22, 25
-    invoke PrintStr, offset szHint,      COL_HINT, 23, 29
-    ret
-DrawBorder endp
+    ; recover loop counter: esi = ang100/600
+    mov     eax, ang100
+    xor     edx, edx
+    mov     ebx, 600
+    div     ebx
+    mov     esi, eax
+    inc     esi
+    jmp     tickLoop
+tickDone:
 
-;-----------------------------------------------------------
-; [4] PROCEDURE: GetTime
-;-----------------------------------------------------------
-GetTime proc
-    invoke GetLocalTime, addr gSysTime
-    ret
-GetTime endp
+    ; [6][7] numLoop - draw 12 hour numerals with TextOut
+    invoke  SetBkMode,    hDC, TRANSPARENT
+    invoke  SetTextColor, hDC, 0E8F5FAh   ; warm near-white
 
-;-----------------------------------------------------------
-; [4] PROCEDURE: DrawClock
-; [2] Colored ASCII clock face
-; [5] Conditions for hand overlaps
-; [6] Nested loops for clear + label drawing
-;-----------------------------------------------------------
-DrawClock proc
-    LOCAL hPos:DWORD, mPos:DWORD, sPos:DWORD
-    LOCAL idx:DWORD,  curCol:DWORD
-    LOCAL rr:DWORD,   cc:DWORD
-    LOCAL rIdx:DWORD, cIdx:DWORD
-    LOCAL yr1:DWORD,  yr2:DWORD,  yr3:DWORD, yr4:DWORD
-
-    ; [6] Nested loops: clear clock area rows 1..18
-    mov  rIdx, 1
-clearRow:
-    .if rIdx >= 19             ; [5] Condition
-        jmp clearRowDone
+    mov     eax, radius
+    xor     edx, edx
+    mov     ebx, 5
+    div     ebx
+    .if eax < 12               ; [5] clamp minimum font size
+        mov eax, 12
     .endif
-    mov  cIdx, 1
-clearCol:
-    .if cIdx >= 79             ; [5] Condition
-        jmp clearColDone
-    .endif
-    invoke PutCh, ' ', COL_PANEL, rIdx, cIdx
-    inc  cIdx
-    jmp  clearCol
-clearColDone:
-    inc  rIdx
-    jmp  clearRow
-clearRowDone:
+    invoke  CreateFont, eax,0,0,0,FW_BOLD,0,0,0,DEFAULT_CHARSET,
+                        OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,
+                        CLEARTYPE_QUALITY,DEFAULT_PITCH,0
+    mov     hFont, eax
+    invoke  SelectObject, hDC, hFont
 
-    invoke GetTime
-
-    ; Hand positions 0..11
-    movzx eax, gSysTime.wHour
-    xor  edx, edx
-    mov  ebx, 12
-    div  ebx
-    mov  hPos, edx
-
-    movzx eax, gSysTime.wMinute
-    xor  edx, edx
-    mov  ebx, 5
-    div  ebx
-    mov  mPos, eax
-
-    movzx eax, gSysTime.wSecond
-    xor  edx, edx
-    mov  ebx, 5
-    div  ebx
-    mov  sPos, eax
-
-    ; [6] Loop: draw hour labels 1..12
-    mov  idx, 0
+    xor     esi, esi
 numLoop:
-    .if idx >= 12              ; [5] Condition
+    .if esi >= 12              ; [5] loop guard
         jmp numDone
     .endif
-    mov  esi, idx
-    mov  edi, [pNums + esi*4]
-    movzx eax, hourRow[esi]
-    mov  rr, eax
-    movzx eax, hourCol[esi]
-    mov  cc, eax
-    movzx eax, byte ptr [edi]
-    invoke PutCh, eax, COL_NUM, rr, cc
-    movzx eax, byte ptr [edi+1]
-    .if eax != 0               ; [5] Condition: two-digit?
-        inc  cc
-        invoke PutCh, eax, COL_NUM, rr, cc
-    .endif
-    inc  idx
-    jmp  numLoop
+
+    mov     eax, esi
+    inc     eax
+    imul    eax, 3000          ; ang100 = (n+1)*3000
+    mov     ang100, eax
+
+    ; position at 80% of innerR
+    mov     eax, innerR
+    imul    eax, 80
+    xor     edx, edx
+    mov     ebx, 100
+    div     ebx
+    invoke  CalcHandPt, clkX, clkY, eax, ang100
+
+    mov     ebx, esi
+    mov     ebx, [pNums + ebx*4]   ; numeral string ptr
+
+    invoke  lstrlen, ebx
+    invoke  GetTextExtentPoint32, hDC, ebx, eax, addr gTsz
+
+    ; centre the glyph on the computed point
+    mov     eax, gTsz.x
+    sar     eax, 1
+    mov     ecx, ptX
+    sub     ecx, eax
+    mov     tX, ecx
+
+    mov     eax, gTsz.y
+    sar     eax, 1
+    mov     ecx, ptY
+    sub     ecx, eax
+    mov     tY, ecx
+
+    invoke  lstrlen, ebx
+    invoke  TextOut, hDC, tX, tY, ebx, eax   ; [7] TextOut
+
+    inc     esi
+    jmp     numLoop
 numDone:
+    invoke  DeleteObject, hFont
 
-    ; Center dot
-    invoke PutCh, 249, COL_HAND_H, 10, 38
+    ; [2] Hour hand - warm white, thick
+    movzx   eax, tm.wHour
+    xor     edx, edx
+    mov     ebx, 12
+    div     ebx
+    imul    edx, 3000
+    movzx   eax, tm.wMinute
+    imul    eax, 50
+    add     edx, eax
+    mov     ang100, edx
+    mov     eax, innerR
+    imul    eax, 55
+    xor     edx, edx
+    mov     ebx, 100
+    div     ebx
+    invoke  DrawHand, hDC, clkX, clkY, eax, ang100, 6, 0F0EADCh
 
-    ; --- Hands drawn at INNER ring (handRow/handCol) ---
-    ; Numbers are on the OUTER ring (hourRow/hourCol)
-    ; so hands and numbers never overlap.
+    ; [2] Minute hand - warm white, medium
+    movzx   eax, tm.wMinute
+    imul    eax, 600
+    movzx   ebx, tm.wSecond
+    imul    ebx, 10
+    add     eax, ebx
+    mov     ang100, eax
+    mov     eax, innerR
+    imul    eax, 80
+    xor     edx, edx
+    mov     ebx, 100
+    div     ebx
+    invoke  DrawHand, hDC, clkX, clkY, eax, ang100, 4, 0F0EADCh
 
-    ; [5] Second hand at inner ring  ('o' = tip)
-    mov  esi, sPos
-    movzx eax, handRow[esi]
-    mov  rr, eax
-    movzx eax, handCol[esi]
-    mov  cc, eax
-    invoke PutCh, 'o', COL_HAND_S, rr, cc
+    ; [2] Second hand - warm orange, thin
+    movzx   eax, tm.wSecond
+    imul    eax, 600
+    mov     ang100, eax
+    mov     eax, innerR
+    imul    eax, 85
+    xor     edx, edx
+    mov     ebx, 100
+    div     ebx
+    invoke  DrawHand, hDC, clkX, clkY, eax, ang100, 2, 00A82DCh
 
-    ; [5] Minute hand - 'X' if overlaps second, '+' otherwise
-    mov  esi, mPos
-    movzx eax, handRow[esi]
-    mov  rr, eax
-    movzx eax, handCol[esi]
-    mov  cc, eax
-    mov  eax, mPos
-    mov  ebx, sPos
-    .if eax == ebx
-        invoke PutCh, 'X', COL_HAND_M, rr, cc
-    .else
-        invoke PutCh, '+', COL_HAND_M, rr, cc
-    .endif
+    ; [2] Centre dot - warm orange
+    invoke  CreateSolidBrush, 00A82DCh
+    mov     hBr, eax
+    invoke  SelectObject, hDC, hBr
+    mov     eax, clkX
+    sub     eax, 6
+    mov     esi, eax
+    mov     eax, clkY
+    sub     eax, 6
+    mov     edi, eax
+    mov     ebx, clkX
+    add     ebx, 6
+    mov     ecx, clkY
+    add     ecx, 6
+    invoke  Ellipse, hDC, esi, edi, ebx, ecx
+    invoke  DeleteObject, hBr
 
-    ; [5] Hour hand - 4 cases: all-overlap, H+M, H+S, alone
-    mov  esi, hPos
-    movzx eax, handRow[esi]
-    mov  rr, eax
-    movzx eax, handCol[esi]
-    mov  cc, eax
-    mov  eax, hPos
-    mov  ebx, mPos
-    mov  ecx, sPos
-    .if eax == ebx && eax == ecx
-        invoke PutCh, '*', COL_HAND_H, rr, cc
-    .elseif eax == ebx
-        invoke PutCh, '#', COL_HAND_H, rr, cc
-    .elseif eax == ecx
-        invoke PutCh, '@', COL_HAND_H, rr, cc
-    .else
-        invoke PutCh, 254, COL_HAND_H, rr, cc
-    .endif
+    ; [7] Build date string  e.g. "Friday  15 May 2026"
+    movzx   eax, tm.wDayOfWeek
+    mov     eax, [pDays   + eax*4]
+    movzx   ebx, tm.wDay
+    movzx   ecx, tm.wMonth
+    mov     ecx, [pMonths + ecx*4]
+    movzx   edx, tm.wYear
+    invoke  wsprintf, addr szDateBuf, addr szDateFmt, eax, ebx, ecx, edx
 
-    ; Digital time HH:MM:SS
-    movzx eax, gSysTime.wHour
-    invoke Print2, eax, COL_INFO, 20, 32
-    invoke PutCh, ':', COL_INFO, 20, 34
-    movzx eax, gSysTime.wMinute
-    invoke Print2, eax, COL_INFO, 20, 35
-    invoke PutCh, ':', COL_INFO, 20, 37
-    movzx eax, gSysTime.wSecond
-    invoke Print2, eax, COL_INFO, 20, 38
+    ; [7] Build time string  e.g. "  18 : 20 : 53"
+    movzx   eax, tm.wHour
+    movzx   ebx, tm.wMinute
+    movzx   ecx, tm.wSecond
+    invoke  wsprintf, addr szTimeBuf, addr szTimeFmt, eax, ebx, ecx
 
-    ; Date: DayName DD MonthName YYYY
-    movzx eax, gSysTime.wDayOfWeek
-    mov  esi, [pDays + eax*4]
-    invoke PrintStr, esi, COL_INFO, 22, 32
+    ; [2][7] Dark info panel strip at bottom
+    invoke  GetClientRect, hWnd, addr rc
+    mov     eax, cyCli
+    sub     eax, 95
+    mov     rc.top, eax
+    invoke  CreateSolidBrush, 00A0A34h   ; same dark maroon
+    mov     hBr, eax
+    invoke  FillRect, hDC, addr rc, hBr
+    invoke  DeleteObject, hBr
 
-    movzx eax, gSysTime.wDayOfWeek
-    mov  esi, [pDays + eax*4]
-    mov  curCol, 32
-dayLen:                        ; [6] Loop: measure day name
-    mov  al, [esi]
-    .if al == 0                ; [5] Condition
-        jmp dayLenDone
-    .endif
-    inc  esi
-    inc  curCol
-    jmp  dayLen
-dayLenDone:
-    invoke PutCh, ' ', COL_INFO, 22, curCol
-    inc  curCol
+    ; [7] Date line - warm gold TextOut
+    invoke  CreateFont, 22,0,0,0,FW_BOLD,0,0,0,DEFAULT_CHARSET,
+                        OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,
+                        CLEARTYPE_QUALITY,DEFAULT_PITCH,0
+    mov     hFont, eax
+    invoke  SelectObject, hDC, hFont
+    invoke  SetTextColor, hDC, 00F91DCh   ; warm gold
+    invoke  SetBkMode,    hDC, TRANSPARENT
 
-    movzx eax, gSysTime.wDay
-    invoke Print2, eax, COL_INFO, 22, curCol
-    add  curCol, 3
+    invoke  lstrlen, addr szDateBuf
+    mov     ecx, eax
+    invoke  GetTextExtentPoint32, hDC, addr szDateBuf, ecx, addr gTsz
+    mov     eax, cxCli
+    sub     eax, gTsz.x
+    sar     eax, 1
+    mov     tX, eax
+    mov     ebx, cyCli
+    sub     ebx, 82
+    invoke  lstrlen, addr szDateBuf
+    invoke  TextOut, hDC, tX, ebx, addr szDateBuf, eax   ; [7]
+    invoke  DeleteObject, hFont
 
-    movzx eax, gSysTime.wMonth
-    mov  esi, [pMonths + eax*4]
-    invoke PrintStr, esi, COL_INFO, 22, curCol
+    ; [7] Time line - warm white TextOut
+    invoke  CreateFont, 34,0,0,0,FW_BOLD,0,0,0,DEFAULT_CHARSET,
+                        OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,
+                        CLEARTYPE_QUALITY,DEFAULT_PITCH,0
+    mov     hFont, eax
+    invoke  SelectObject, hDC, hFont
+    invoke  SetTextColor, hDC, 0E1F5FFh   ; warm near-white
+    invoke  SetBkMode,    hDC, TRANSPARENT
 
-    movzx eax, gSysTime.wMonth
-    mov  esi, [pMonths + eax*4]
-monLen:                        ; [6] Loop: measure month name
-    mov  al, [esi]
-    .if al == 0                ; [5] Condition
-        jmp monLenDone
-    .endif
-    inc  esi
-    inc  curCol
-    jmp  monLen
-monLenDone:
-    invoke PutCh, ' ', COL_INFO, 22, curCol
-    inc  curCol
+    invoke  lstrlen, addr szTimeBuf
+    mov     ecx, eax
+    invoke  GetTextExtentPoint32, hDC, addr szTimeBuf, ecx, addr gTsz
+    mov     eax, cxCli
+    sub     eax, gTsz.x
+    sar     eax, 1
+    mov     tX, eax
+    mov     ebx, cyCli
+    sub     ebx, 52
+    invoke  lstrlen, addr szTimeBuf
+    invoke  TextOut, hDC, tX, ebx, addr szTimeBuf, eax   ; [7]
+    invoke  DeleteObject, hFont
 
-    ; Year 4 digits
-    ; IMPORTANT: all year digits saved before any invoke call,
-    ; because invoke clobbers edx between divisions.
-    movzx eax, gSysTime.wYear
-    xor  edx, edx
-    mov  ebx, 1000
-    div  ebx              ; eax=thousands, edx=remainder
-    add  eax, '0'
-    mov  yr1, eax
-    mov  eax, edx
-    xor  edx, edx
-    mov  ebx, 100
-    div  ebx              ; eax=hundreds, edx=remainder
-    add  eax, '0'
-    mov  yr2, eax
-    mov  eax, edx
-    xor  edx, edx
-    mov  ebx, 10
-    div  ebx              ; eax=tens, edx=units
-    add  eax, '0'
-    mov  yr3, eax
-    add  edx, '0'
-    mov  yr4, edx         ; all digits saved, safe to invoke now
-    invoke PutCh, yr1, COL_INFO, 22, curCol
-    inc  curCol
-    invoke PutCh, yr2, COL_INFO, 22, curCol
-    inc  curCol
-    invoke PutCh, yr3, COL_INFO, 22, curCol
-    inc  curCol
-    invoke PutCh, yr4, COL_INFO, 22, curCol
     ret
 DrawClock endp
 
 ;-----------------------------------------------------------
-; [4] PROCEDURE: WriteLog
-; [1] FILE HANDLING - CreateFile, WriteFile, CloseHandle
-; [5] Condition on flag (0=open/start, 1=stop/close)
+; [1][4] WriteLog  flag  (0=start, 1=stop)
+;        FILE HANDLING: CreateFile / WriteFile / CloseHandle
+; [5]    Condition on flag
 ;-----------------------------------------------------------
 WriteLog proc flag:DWORD
-
-    .if flag == 0              ; [5] Condition: session start
-        invoke CreateFile,
-               addr szLogFile,
+    .if flag == 0              ; [5] open + write start
+        invoke CreateFile, addr szLogFile,
                GENERIC_WRITE, 0, NULL,
                CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL
         mov  hLog, eax
-        invoke WriteFile, hLog,
-               addr szLogStart, LENGTHOF szLogStart - 1,
-               addr dwWritten, NULL
-    .else                      ; [5] Condition: session end
-        invoke WriteFile, hLog,
-               addr szLogStop, LENGTHOF szLogStop - 1,
-               addr dwWritten, NULL
+        invoke WriteFile, hLog, addr szLogStart,
+               LENGTHOF szLogStart - 1, addr dwWritten, NULL
+    .else                      ; [5] write stop + close
+        invoke WriteFile, hLog, addr szLogStop,
+               LENGTHOF szLogStop - 1, addr dwWritten, NULL
         invoke CloseHandle, hLog
     .endif
     ret
 WriteLog endp
 
 ;-----------------------------------------------------------
-; Entry point
+; [3][4] IntExHandler  (C calling convention = cdecl)
+;
+;   Raw SEH handler placed on the fs:[0] chain before each
+;   INT 21h / INT 10h call.  Win32 protected mode cannot
+;   dispatch these through the real-mode IDT; the CPU raises
+;   an exception instead.  This handler:
+;     1. Receives the faulting CONTEXT via pContext.
+;     2. Adds 2 to CONTEXT.Eip (INT xx = 2 bytes: CD + n).
+;     3. Returns 0 (ExceptionContinueExecution) so the OS
+;        resumes at the instruction after the INT.
+;
+;   cdecl is required: the Windows exception dispatcher
+;   uses __cdecl (caller cleans the 4-argument stack).
+;   CONTEXT.Eip is at offset 0xB8 in the x86 CONTEXT struct.
+;-----------------------------------------------------------
+IntExHandler proc C pRecord:DWORD, pFrame:DWORD, pContext:DWORD, pDispatch:DWORD
+    mov  esi, pContext
+    add  dword ptr [esi + 0B8h], 2   ; skip 2-byte INT opcode
+    xor  eax, eax                    ; ExceptionContinueExecution
+    ret
+IntExHandler endp
+
+;-----------------------------------------------------------
+; [3][4] TimerProc
+;
+;   winmm timer-interrupt callback (fires every 1000 ms on a
+;   dedicated OS timer-interrupt thread).  Calls PostMessage
+;   so all GDI work stays on the main thread.
+;-----------------------------------------------------------
+TimerProc proc uTimerID:DWORD, uMsg:DWORD, dwUser:DWORD, dw1:DWORD, dw2:DWORD
+    invoke PostMessage, hWnd, WM_USER, 0, 0
+    ret
+TimerProc endp
+
+;-----------------------------------------------------------
+; [4][5] WndProc - window procedure
+;-----------------------------------------------------------
+WndProc proc hW:HWND, uMsg:UINT, wParam:WPARAM, lParam:LPARAM
+    LOCAL ps:PAINTSTRUCT
+    LOCAL hDC:HDC
+
+    .if uMsg == WM_SIZE                ; [5] track client size
+        mov     eax, lParam
+        movzx   ecx, ax
+        mov     cxCli, ecx
+        shr     eax, 16
+        movzx   ecx, ax
+        mov     cyCli, ecx
+
+    .elseif uMsg == WM_ERASEBKGND     ; [5] suppress flicker
+        mov eax, 1
+        ret
+
+    .elseif uMsg == WM_USER            ; [3] timer-interrupt tick
+        invoke  InvalidateRect, hW, NULL, TRUE
+
+    .elseif uMsg == WM_PAINT           ; [5]
+        invoke  BeginPaint, hW, addr ps
+        mov     hDC, eax
+        invoke  DrawClock, hDC         ; [4] call procedure
+        invoke  EndPaint,  hW, addr ps
+
+    .elseif uMsg == WM_DESTROY         ; [5]
+        ; [3] stop timer interrupt
+        .if hTimerID != 0
+            invoke  timeKillEvent, hTimerID
+            invoke  timeEndPeriod, 1
+            mov     hTimerID, 0
+        .endif
+        ; [1] close log file
+        invoke  WriteLog, 1
+        invoke  PostQuitMessage, 0
+
+    .else
+        invoke  DefWindowProc, hW, uMsg, wParam, lParam
+        ret
+    .endif
+
+    xor eax, eax
+    ret
+WndProc endp
+
+;-----------------------------------------------------------
+; [4][6] WinMain - entry point
 ;-----------------------------------------------------------
 WinMain proc
-    LOCAL ci:CONSOLE_CURSOR_INFO
-    LOCAL written:DWORD
-
-    ; Get console handles first
-    invoke GetStdHandle, STD_OUTPUT_HANDLE
-    mov  hConsole, eax
-    invoke GetStdHandle, STD_INPUT_HANDLE
-    mov  hConIn, eax
-    invoke SetConsoleMode, hConIn, 0
+    invoke  GetModuleHandle, NULL
+    mov     hInst, eax
 
     ; -------------------------------------------------------
-    ; [3] INTERRUPT & BIOS REFERENCE
+    ; [3] INTERRUPT & BIOS DEMONSTRATION
     ;
-    ; In 16-bit real-mode DOS, these interrupts would run here:
+    ;   INT 21h  AH=2Ch  DOS  - Get System Time
+    ;     Real-mode: CH=hours, CL=minutes, DH=seconds
+    ;   INT 10h  AH=0Fh  BIOS - Get Current Video Mode
+    ;     Real-mode: AL=mode, AH=columns, BH=active page
     ;
-    ;   INT 21h  AH=09h  (DOS - Print String)
-    ;   ----------------------------------------
-    ;   mov  ah, 09h
-    ;   mov  dx, offset szIntro   ; string ends with '$'
-    ;   int  21h
-    ;
-    ;   INT 10h  AH=0Fh  (BIOS - Get Video Mode)
-    ;   ----------------------------------------
-    ;   mov  ah, 0Fh
-    ;   int  10h
-    ;   ; AL = video mode, AH = columns, BH = active page
-    ;
-    ; Win32 protected mode does not support these; we use
-    ; WriteConsole (which internally calls Windows syscall
-    ; INT 2Eh / SYSENTER - the Win32 kernel interrupt).
+    ;   In Win32 protected mode these faults are caught by
+    ;   IntExHandler (raw SEH on fs:[0] chain).  The handler
+    ;   advances EIP past each 2-byte INT instruction and
+    ;   returns ExceptionContinueExecution (0), so execution
+    ;   continues normally at the next statement.
     ; -------------------------------------------------------
-    invoke WriteConsole, hConsole,
-           addr szIntro, LENGTHOF szIntro - 1,
-           addr written, NULL
-    invoke Sleep, 1200
+    assume fs:nothing
 
-    ; [1] FILE HANDLING - open log, write start entry
-    invoke WriteLog, 0
+    push    offset IntExHandler        ; install SEH handler
+    push    dword ptr fs:[0]           ; push previous chain head
+    mov     dword ptr fs:[0], esp      ; fs:[0] -> our frame
 
-    ; [7] TEXT MODE UI - draw full 80x25 interface
-    invoke ClearScreen
-    invoke DrawBorder
+    mov     ah, 2Ch
+    int     21h                        ; [3] INT 21h: DOS interrupt
 
-    ; [6] MAIN LOOP - update every 200ms, exit on ESC
-mainLoop:
-    invoke DrawClock          ; [4] Call procedure
-    invoke Sleep, 200
-    invoke GetAsyncKeyState, 1Bh   ; VK_ESCAPE
-    test  eax, 8000h
-    jz    mainLoop            ; [5] Condition: not pressed -> loop
+    mov     ah, 0Fh
+    int     10h                        ; [3] INT 10h: BIOS interrupt
 
-    ; ESC pressed: close log and exit
-    invoke WriteLog, 1        ; [1] Write stop + CloseHandle
+    pop     dword ptr fs:[0]           ; restore previous handler
+    add     esp, 4
 
-    mov  ci.dwSize,   10
-    mov  ci.bVisible, TRUE
-    invoke SetConsoleCursorInfo, hConsole, addr ci
-    invoke ExitProcess, 0
+    ; [1] Open log file (file handling)
+    invoke  WriteLog, 0
+
+    ; Register window class
+    mov     gWc.cbSize,       sizeof WNDCLASSEX
+    mov     gWc.style,        CS_HREDRAW or CS_VREDRAW
+    mov     gWc.lpfnWndProc,  offset WndProc
+    mov     gWc.cbClsExtra,   0
+    mov     gWc.cbWndExtra,   0
+    push    hInst
+    pop     gWc.hInstance
+    invoke  LoadIcon,   NULL, IDI_APPLICATION
+    mov     gWc.hIcon,   eax
+    mov     gWc.hIconSm, eax
+    invoke  LoadCursor, NULL, IDC_ARROW
+    mov     gWc.hCursor, eax
+    invoke  CreateSolidBrush, 0CDE2F0h
+    mov     gWc.hbrBackground, eax
+    mov     gWc.lpszMenuName,  NULL
+    mov     gWc.lpszClassName, offset szClass
+    invoke  RegisterClassEx, addr gWc
+
+    invoke  CreateWindowEx,
+            WS_EX_APPWINDOW,
+            addr szClass, addr szTitle,
+            WS_OVERLAPPEDWINDOW,
+            CW_USEDEFAULT, CW_USEDEFAULT,
+            WIN_W, WIN_H,
+            NULL, NULL, hInst, NULL
+    mov     hWnd, eax
+
+    invoke  ShowWindow,  hWnd, SW_SHOWDEFAULT
+    invoke  UpdateWindow, hWnd
+
+    ; [3] Start timer interrupt (timeSetEvent = winmm)
+    invoke  timeBeginPeriod, 1
+    invoke  timeSetEvent, 1000, 1, addr TimerProc, 0, TIME_PERIODIC
+    mov     hTimerID, eax
+
+    ; [6] Message pump loop
+msgLoop:
+    invoke  GetMessage, addr gMsg, NULL, 0, 0
+    test    eax, eax
+    jz      msgDone                    ; [5] WM_QUIT -> exit
+    invoke  TranslateMessage, addr gMsg
+    invoke  DispatchMessage,  addr gMsg
+    jmp     msgLoop                    ; [6] loop back
+msgDone:
+    invoke  ExitProcess, 0
 WinMain endp
 
 start:
-    call WinMain
+    call    WinMain
 end start
